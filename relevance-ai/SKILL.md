@@ -915,6 +915,192 @@ export async function POST(request: Request) {
 }
 ```
 
+### Cliente Completo con Retry (TypeScript)
+
+```typescript
+// lib/relevance-ai.ts
+
+interface RelevanceAIConfig {
+  apiKey: string;
+  orgId: string;
+  baseUrl?: string;
+}
+
+interface TriggerOptions {
+  message: string;
+  agentId: string;
+  threadId?: string;
+  metadata?: Record<string, any>;
+}
+
+interface TriggerResponse {
+  thread_id: string;
+  messages: Array<{ role: string; content: string }>;
+  actions?: Array<{ type: string; result: any }>;
+  metadata?: {
+    tokens_used: number;
+    model: string;
+  };
+}
+
+export class RelevanceAIClient {
+  private baseUrl: string;
+  private headers: HeadersInit;
+
+  constructor(config: RelevanceAIConfig) {
+    this.baseUrl = config.baseUrl || `https://api-${config.orgId}.stack.tryrelevance.com/latest`;
+    this.headers = {
+      'Content-Type': 'application/json',
+      'Authorization': config.apiKey
+    };
+  }
+
+  async triggerAgent(options: TriggerOptions, retries = 3): Promise<TriggerResponse> {
+    const payload = {
+      message: {
+        role: 'user',
+        content: options.message
+      },
+      agent_id: options.agentId,
+      ...(options.threadId && { thread_id: options.threadId }),
+      ...(options.metadata && { metadata: options.metadata })
+    };
+
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        const response = await fetch(`${this.baseUrl}/agents/trigger`, {
+          method: 'POST',
+          headers: this.headers,
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          const error = await response.text();
+          if (response.status === 429 && attempt < retries) {
+            // Rate limit - wait and retry
+            await this.delay(Math.pow(2, attempt) * 1000);
+            continue;
+          }
+          throw new Error(`Relevance AI error (${response.status}): ${error}`);
+        }
+
+        return response.json();
+      } catch (error) {
+        if (attempt === retries) throw error;
+        await this.delay(1000 * attempt);
+      }
+    }
+
+    throw new Error('Max retries exceeded');
+  }
+
+  async getAgent(agentId: string): Promise<any> {
+    const response = await fetch(`${this.baseUrl}/agents/${agentId}`, {
+      headers: this.headers
+    });
+    return response.json();
+  }
+
+  async listAgents(): Promise<any[]> {
+    const response = await fetch(`${this.baseUrl}/agents`, {
+      headers: this.headers
+    });
+    return response.json();
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+}
+
+// Uso
+const client = new RelevanceAIClient({
+  apiKey: process.env.RELEVANCE_AI_API_KEY!,
+  orgId: 'f1db6c'
+});
+
+const response = await client.triggerAgent({
+  message: 'Hola, necesito ayuda con mi pedido',
+  agentId: 'agent_abc123',
+  threadId: 'user_456' // Para continuidad
+});
+```
+
+### Integración con n8n
+
+```typescript
+// Ejemplo de HTTP Request node en n8n para llamar a Relevance AI
+
+// Node: HTTP Request
+{
+  "method": "POST",
+  "url": "https://api-f1db6c.stack.tryrelevance.com/latest/agents/trigger",
+  "authentication": "genericCredentialType",
+  "genericAuthType": "httpHeaderAuth",
+  "sendHeaders": true,
+  "headerParameters": {
+    "parameters": [
+      {
+        "name": "Content-Type",
+        "value": "application/json"
+      }
+    ]
+  },
+  "sendBody": true,
+  "bodyParameters": {
+    "parameters": [
+      {
+        "name": "message",
+        "value": "={ \"role\": \"user\", \"content\": \"{{ $json.message }}\" }"
+      },
+      {
+        "name": "agent_id",
+        "value": "{{ $env.RELEVANCE_AGENT_ID }}"
+      },
+      {
+        "name": "thread_id",
+        "value": "{{ $json.sender_id }}"
+      }
+    ]
+  }
+}
+
+// Header Auth node:
+{
+  "name": "Authorization",
+  "value": "{{ $env.RELEVANCE_AI_API_KEY }}"
+}
+```
+
+### Flujo WhatsApp → n8n → Relevance AI
+
+```yaml
+# Estructura del workflow n8n
+
+1. Webhook Trigger:
+   - Path: /whatsapp-incoming
+   - Method: POST
+
+2. Extract Data (Set node):
+   - phone: {{ $json.From }}
+   - message: {{ $json.Body }}
+   - sender_id: {{ $json.From }}
+
+3. HTTP Request (Relevance AI):
+   - URL: https://api-f1db6c.stack.tryrelevance.com/latest/agents/trigger
+   - Body:
+     message: { role: "user", content: "{{ $json.message }}" }
+     agent_id: "{{ $env.AGENT_ID }}"
+     thread_id: "{{ $json.sender_id }}"
+
+4. Format Response (Set node):
+   - response: {{ $json.messages[0].content }}
+
+5. WhatsApp Reply (HTTP Request):
+   - URL: WhatsApp Business API
+   - Body: { to: "{{ $json.phone }}", text: "{{ $json.response }}" }
+```
+
 ---
 
 ## 11. Referencias
@@ -957,4 +1143,94 @@ export async function POST(request: Request) {
 ```env
 RELEVANCE_AI_API_KEY=xxx
 RELEVANCE_AI_ORG_ID=f1db6c
+```
+
+---
+
+## 13. Troubleshooting API
+
+### Rate Limits
+
+| Plan | Requests/min | Concurrent | Daily |
+|------|--------------|------------|-------|
+| Free | 60 | 5 | 1,000 |
+| Pro | 300 | 20 | 50,000 |
+| Enterprise | Custom | Custom | Unlimited |
+
+### Códigos de Error HTTP
+
+| Código | Significado | Solución |
+|--------|-------------|----------|
+| 400 | Bad Request | Revisar formato del JSON |
+| 401 | Unauthorized | Verificar API key |
+| 403 | Forbidden | Sin permisos para este recurso |
+| 404 | Not Found | Verificar agent_id o endpoint |
+| 422 | Unprocessable Entity | Datos inválidos en el body |
+| 429 | Too Many Requests | Implementar backoff exponencial |
+| 500 | Internal Server Error | Reintentar, contactar soporte si persiste |
+| 503 | Service Unavailable | Relevance AI en mantenimiento |
+
+### Implementar Backoff Exponencial
+
+```typescript
+async function callWithBackoff(fn: () => Promise<any>, maxRetries = 5) {
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      if (error.status !== 429 || attempt === maxRetries - 1) {
+        throw error;
+      }
+      const delay = Math.min(1000 * Math.pow(2, attempt), 30000);
+      await new Promise(r => setTimeout(r, delay));
+    }
+  }
+}
+```
+
+### Errores Comunes de Integración
+
+| Error | Causa | Solución |
+|-------|-------|----------|
+| `agent_id not found` | ID incorrecto o agente eliminado | Verificar ID en UI |
+| `Invalid API key` | Key expirada o mal copiada | Regenerar key |
+| `Thread not found` | Thread ID inválido | Crear nuevo thread |
+| `Timeout` | Proceso muy largo | Aumentar timeout o simplificar flujo |
+| `Tool execution failed` | Error en tool externa | Verificar logs de la tool |
+| `Knowledge base empty` | KB sin documentos | Cargar contenido a KB |
+
+### Debugging Tips
+
+1. **Usar thread_id consistente**: Mismo ID = misma conversación
+2. **Loggear requests completos**: URL, headers, body, response
+3. **Testear en UI primero**: Si funciona en UI, el problema es del código
+4. **Verificar timezone**: Para cron triggers, confirmar timezone correcto
+5. **Isolar variables**: Probar con valores hardcodeados primero
+
+### Validar Payload antes de Enviar
+
+```typescript
+function validatePayload(payload: any): string[] {
+  const errors: string[] = [];
+
+  if (!payload.message?.content) {
+    errors.push('message.content is required');
+  }
+
+  if (!payload.agent_id) {
+    errors.push('agent_id is required');
+  }
+
+  if (payload.message?.content?.length > 100000) {
+    errors.push('message too long (max 100k chars)');
+  }
+
+  return errors;
+}
+
+// Uso
+const errors = validatePayload(payload);
+if (errors.length > 0) {
+  throw new Error(`Invalid payload: ${errors.join(', ')}`);
+}
 ```
